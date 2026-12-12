@@ -19,14 +19,14 @@ function runCli(args) {
 test("--help and --version exit 0", () => {
   const h = runCli(["--help"]);
   assert.equal(h.status, 0, h.stderr);
-  assert.match(h.stdout, /one-shot v0\.3\.0/);
+  assert.match(h.stdout, /one-shot v0\.4\.0/);
   assert.match(h.stdout, /install/);
   assert.match(h.stdout, /verify/);
   assert.match(h.stdout, /hook-check/);
 
   const v = runCli(["--version"]);
   assert.equal(v.status, 0, v.stderr);
-  assert.equal(v.stdout.trim(), "0.3.0");
+  assert.equal(v.stdout.trim(), "0.4.0");
 });
 
 test("unknown command exits 2", () => {
@@ -258,6 +258,157 @@ test("REV: hook-check does not hang when spawned with an open stdin pipe", async
       });
     });
     assert.equal(code, 0);
+  } finally {
+    fs.rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// G2.A: interface parity between the direct verifier and the CLI wrapper.
+// Both entry points must agree on exit codes, ordered checks and stdout, and
+// must reject tampering regardless of file timestamps.
+// ---------------------------------------------------------------------------
+
+const VERIFY = path.join(__dirname, "..", "one-shot", "scripts", "verify.mjs");
+
+function runDirect(args, input = "") {
+  return spawnSync(process.execPath, [VERIFY, ...args], {
+    encoding: "utf-8", timeout: 30_000, input,
+  });
+}
+
+test("G2 parity: usage errors exit 2 on both entry points", () => {
+  const missing = fs.mkdtempSync(path.join(os.tmpdir(), "one-shot-usage-"));
+  try {
+    const cases = [
+      ["--dir"],
+      ["--nope"],
+      ["--dir", path.join(missing, "does-not-exist")],
+    ];
+    for (const bad of cases) {
+      const direct = runDirect(bad);
+      const wrapped = runCli(["verify", ...bad]);
+      assert.equal(direct.status, 2, `direct ${bad.join(" ")}: ${direct.stderr}`);
+      assert.equal(wrapped.status, 2, `wrapped ${bad.join(" ")}: ${wrapped.stderr}`);
+      assert.match(direct.stderr, /ERROR:/);
+      assert.match(wrapped.stderr, /ERROR:/);
+    }
+  } finally {
+    fs.rmSync(missing, { recursive: true, force: true });
+  }
+});
+
+test("G2 parity: direct and wrapped runs produce identical ordered checks and receipts", () => {
+  const makeProject = (files) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "one-shot-parity-"));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    return dir;
+  };
+  const files = {
+    "index.html": "<html><body><h1>Parity</h1></body></html>\n",
+    "server.js": "export const ok = true;\n",
+    "tests/app.test.js": 'test("real", () => {});\n',
+    "one-shot-work/contract.json": JSON.stringify({
+      deliverables: ["index.html"],
+      criteria: [{ id: "c1", criterion: "index exists", check: `${JSON.stringify(process.execPath)} -e "process.exit(0)"` }],
+    }),
+  };
+  const a = makeProject(files);
+  const b = makeProject(files);
+  try {
+    const direct = runDirect(["--dir", a, "--skip-browser"]);
+    const wrapped = runCli(["verify", "--dir", b, "--skip-browser"]);
+    assert.equal(direct.status, 0, direct.stdout + direct.stderr);
+    assert.equal(wrapped.status, 0, wrapped.stdout + wrapped.stderr);
+    const norm = (text, dir) => text.replaceAll(dir, "<DIR>");
+    assert.equal(norm(direct.stdout, a), norm(wrapped.stdout, b), "stdout differs beyond the project path");
+    const readChecks = (dir) => {
+      const r = JSON.parse(fs.readFileSync(path.join(dir, "one-shot-work", "GATE-RECEIPT.json"), "utf-8"));
+      return JSON.stringify({ status: r.status, checks: r.checks, treeHash: r.treeHash, fileCount: r.fileCount, summary: r.summary });
+    };
+    assert.equal(readChecks(a), readChecks(b), "receipt checks differ between entry points");
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true });
+    fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test("G2 parity: spaces and Unicode in --contract/--out/--dir paths work on both entry points", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "one-shot-unicode-"));
+  const proj = path.join(base, "proj ünïcode space");
+  const contractDir = path.join(base, "contracts folder");
+  const outDir = path.join(base, "output folder");
+  try {
+    fs.mkdirSync(path.join(proj, "public"), { recursive: true });
+    fs.mkdirSync(contractDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(proj, "public", "index.html"), "<html><body>clean</body></html>\n");
+    const contractPath = path.join(contractDir, "my contract.json");
+    fs.writeFileSync(contractPath, JSON.stringify({ deliverables: ["public/index.html"] }));
+    const outPath = path.join(outDir, "receipt with space.json");
+
+    const direct = runDirect(["--dir", proj, "--contract", contractPath, "--out", outPath, "--skip-browser"]);
+    assert.equal(direct.status, 0, direct.stdout + direct.stderr);
+    assert.ok(fs.existsSync(outPath));
+
+    fs.rmSync(outPath);
+    const wrapped = runCli(["verify", "--dir", proj, "--contract", contractPath, "--out", outPath, "--skip-browser"]);
+    assert.equal(wrapped.status, 0, wrapped.stdout + wrapped.stderr);
+    assert.ok(fs.existsSync(outPath));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("G2 parity: malformed receipt exits 1 with INVALID_RECEIPT on both entry points", () => {
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "one-shot-badreceipt-"));
+  try {
+    fs.mkdirSync(path.join(proj, "one-shot-work"), { recursive: true });
+    fs.writeFileSync(path.join(proj, "one-shot-work", "GATE-RECEIPT.json"), "{ not json");
+    const direct = runDirect(["--dir", proj, "--check-receipt"]);
+    const wrapped = runCli(["verify", "--dir", proj, "--check-receipt"]);
+    assert.equal(direct.status, 1, direct.stdout + direct.stderr);
+    assert.equal(wrapped.status, 1, wrapped.stdout + wrapped.stderr);
+    assert.match(direct.stdout + direct.stderr, /INVALID_RECEIPT/);
+    assert.match(wrapped.stdout + wrapped.stderr, /INVALID_RECEIPT/);
+  } finally {
+    fs.rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test("G2 parity: same-length edit with restored timestamps is still stale", () => {
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "one-shot-timestamps-"));
+  try {
+    const file = path.join(proj, "app.js");
+    fs.writeFileSync(file, "export const value = 111;\n");
+    assert.equal(runDirect(["--dir", proj, "--skip-browser"]).status, 0);
+    const before = fs.statSync(file);
+    fs.writeFileSync(file, "export const value = 222;\n"); // identical byte length
+    fs.utimesSync(file, before.atime, before.mtime);
+    const stale = runDirect(["--dir", proj, "--check-receipt"]);
+    assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+    assert.match(stale.stdout + stale.stderr, /STALE_OR_FORGED_RECEIPT/);
+  } finally {
+    fs.rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test("G2: hook-check with delayed stdin still blocks on a missing receipt", async () => {
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "one-shot-delayed-"));
+  try {
+    fs.mkdirSync(path.join(proj, "one-shot-work"), { recursive: true });
+    fs.writeFileSync(path.join(proj, "one-shot-work", "contract.json"), JSON.stringify({ deliverables: [] }));
+    const code = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [CLI, "hook-check", "--dir", proj], { stdio: ["pipe", "pipe", "pipe"] });
+      const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("hook-check hung on delayed stdin")); }, 8000);
+      child.on("exit", (c) => { clearTimeout(timer); resolve(c); });
+      setTimeout(() => { child.stdin.write(JSON.stringify({ stop_hook_active: false })); child.stdin.end(); }, 200);
+    });
+    assert.equal(code, 2);
   } finally {
     fs.rmSync(proj, { recursive: true, force: true });
   }

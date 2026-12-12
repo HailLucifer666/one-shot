@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * one-shot v0.3.0 executable release-gate verifier.
+ * one-shot v0.4.0 executable release-gate verifier.
  * Zero external dependencies — Node 20+ built-ins only.
  *
  * Produces a tamper-proof GATE-RECEIPT.json (with SHA-256 treeHash) and exits:
@@ -16,9 +16,11 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
+const PROFILE_SCHEMA = 1;
 
 const SKIP_DIRS = new Set([
   "node_modules", ".git", ".next", "dist", "build", ".venv", "venv",
@@ -113,6 +115,143 @@ function isInsideRoot(realRoot, targetPath) {
   return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
+function profileError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function canonicalPath(p) {
+  const abs = path.resolve(p);
+  return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs));
+}
+
+function isInsideOrEqual(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+/**
+ * Claim a fresh profile file exclusively before any command runs.
+ * Relative paths resolve against the caller's cwd (same rule as --out).
+ */
+function startProfile(rawPath, { root, contractPath, outPath }) {
+  if (rawPath === null || rawPath === undefined) return null;
+  if (typeof rawPath !== "string" || rawPath.trim() === "") {
+    throw profileError("missing value for --profile", "PROFILE_INVALID");
+  }
+  const target = path.resolve(rawPath);
+  const dir = path.dirname(target);
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    throw profileError(`profile directory does not exist: ${dir}`, "PROFILE_INVALID");
+  }
+  const canonical = path.join(fs.realpathSync(dir), path.basename(target));
+  if (isInsideOrEqual(fs.realpathSync(root), canonical)) {
+    throw profileError("profile path must be outside the measured project", "PROFILE_INVALID");
+  }
+  for (const [label, candidate] of [["contract", contractPath], ["receipt", outPath]]) {
+    if (!candidate) continue;
+    let canonCandidate;
+    try {
+      canonCandidate = canonicalPath(candidate);
+    } catch {
+      continue;
+    }
+    if (canonCandidate === canonical) throw profileError(`profile path overlaps the ${label} path`, "PROFILE_INVALID");
+  }
+  let fd;
+  try {
+    fd = fs.openSync(canonical, "wx");
+  } catch (err) {
+    if (err.code === "EEXIST") throw profileError(`profile file already exists: ${canonical}`, "PROFILE_EXISTS");
+    throw profileError(`cannot create profile: ${err.message}`, "PROFILE_INVALID");
+  }
+  return {
+    target: canonical,
+    fd,
+    schema: PROFILE_SCHEMA,
+    startedAt: new Date().toISOString(),
+    started: performance.now(),
+    spans: [],
+    counters: { commands: 0, files: 0, bytesScanned: 0 },
+    server: null,
+    browser: null,
+  };
+}
+
+function profileSpan(profile, id, ms, meta = {}) {
+  if (!profile) return;
+  profile.spans.push({
+    id,
+    occurrence: meta.occurrence ?? 1,
+    ms: Math.max(0, Number(ms.toFixed(3))),
+    outcome: meta.outcome ?? null,
+    skipped: Boolean(meta.skipped),
+    nested: Boolean(meta.nested),
+    checkId: meta.checkId ?? null,
+  });
+}
+
+function measuredSync(profile, id, work, meta = {}) {
+  if (!profile) return work();
+  const start = performance.now();
+  let threw = true;
+  try {
+    const value = work();
+    threw = false;
+    return value;
+  } finally {
+    profileSpan(profile, id, performance.now() - start, { ...meta, outcome: meta.outcome ?? (threw ? "threw" : "ok") });
+  }
+}
+
+async function measured(profile, id, work, meta = {}) {
+  if (!profile) return work();
+  const start = performance.now();
+  let threw = true;
+  try {
+    const value = await work();
+    threw = false;
+    return value;
+  } finally {
+    profileSpan(profile, id, performance.now() - start, { ...meta, outcome: meta.outcome ?? (threw ? "threw" : "ok") });
+  }
+}
+
+function finishProfile(profile, { complete, error = null } = {}) {
+  if (!profile) return null;
+  const usage = process.cpuUsage();
+  const resource = process.resourceUsage();
+  const payload = {
+    schema: profile.schema,
+    verifierVersion: VERSION,
+    complete: Boolean(complete),
+    error: error ? String(error).slice(0, 300) : null,
+    startedAt: profile.startedAt,
+    totalMs: Number((performance.now() - profile.started).toFixed(3)),
+    counters: profile.counters,
+    spans: profile.spans,
+    server: profile.server,
+    browser: profile.browser,
+    cpu: { userMicros: usage.user, systemMicros: usage.system, scope: "parent verifier process only; child commands not attributed" },
+    memory: { maxRssKiB: resource.maxRSS, scope: "parent verifier process only" },
+    limits: [
+      "durations are monotonic and parent-process only",
+      "nested spans are marked and must not be summed with their parents",
+      "no commands, file contents, or environment values are recorded",
+    ],
+  };
+  try {
+    fs.writeSync(profile.fd, JSON.stringify(payload, null, 2) + "\n");
+    fs.fsyncSync(profile.fd);
+    fs.closeSync(profile.fd);
+    return { writeError: null };
+  } catch (err) {
+    try { fs.closeSync(profile.fd); } catch { /* already closed */ }
+    return { writeError: err.message };
+  }
+}
+
 export function walkFiles(root, symlinkIssues = null) {
   const results = [];
   let realRoot;
@@ -190,20 +329,12 @@ export function countTestDefinitions(root, allFiles = walkFiles(root)) {
     if (!TEST_FILE_RE.test(rel)) continue;
     if (![".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".py"].includes(ext)) continue;
     const stripped = stripComments(fs.readFileSync(file, "utf-8"), ext);
-    if (ext === ".py") {
-      const m = stripped.match(/^\s*(?:async\s+)?def\s+test_\w+\s*\(/gm);
-      if (m) total += m.length;
-    } else {
-      const noStrings = stripJsStrings(stripped);
-      // Exclude .skip, .todo, and property method calls like /re/.test(x) (V5)
-      const m = noStrings.match(/(?:^|[^\w$.])(?:test|it)(?:\.only)?\s*\(/gm);
-      if (m) total += m.length;
-    }
+    total += countTestsInText(stripped, ext);
   }
   return total;
 }
 
-export function checkReceipt(root, outPath, { contractPath = null } = {}) {
+export function checkReceipt(root, outPath, { contractPath = null, profile = null } = {}) {
   const receiptPath = outPath ? path.resolve(outPath) : path.join(root, "one-shot-work", "GATE-RECEIPT.json");
   if (!fs.existsSync(receiptPath)) {
     return { ok: false, code: "MISSING_RECEIPT", detail: `receipt not found at ${receiptPath}` };
@@ -223,7 +354,7 @@ export function checkReceipt(root, outPath, { contractPath = null } = {}) {
       : "unknown";
     return { ok: false, code: "GATE_BLOCKED", detail: `receipt status is ${receipt.status} (failing: ${failing})` };
   }
-  const { treeHash } = computeTreeHash(root, { contractPath });
+  const { treeHash } = measuredSync(profile, "receipt-tree-hash", () => computeTreeHash(root, { contractPath }), { nested: true });
   if (!receipt.treeHash || receipt.treeHash !== treeHash) {
     return {
       ok: false,
@@ -345,7 +476,8 @@ export function auditDomElements({ textNodes = [], controls = [], images = [] } 
   ];
 }
 
-function runShell(cmd, cwd, timeoutMs = 120_000) {
+function runShell(cmd, cwd, timeoutMs = 120_000, profile = null) {
+  if (profile) profile.counters.commands += 1;
   const res = spawnSync(cmd, {
     cwd,
     shell: true,
@@ -400,6 +532,9 @@ function httpRequest(port, method, urlPath, body = null, headers = {}) {
 async function waitForServer(port, healthPath, child = null, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = "no response";
+  let attempt = 0;
+  // Fast first retries, then the original 150 ms cap. The deadline is unchanged.
+  const delays = [10, 25, 50, 100, 150];
   while (Date.now() < deadline) {
     if (child && child.exitCode !== null) {
       throw new Error(`server exited immediately with code ${child.exitCode} before becoming ready`);
@@ -409,7 +544,10 @@ async function waitForServer(port, healthPath, child = null, timeoutMs = 10_000)
       return res;
     } catch (err) {
       lastErr = err.message;
-      await new Promise((r) => setTimeout(r, 150));
+      const delay = delays[Math.min(attempt, delays.length - 1)];
+      attempt += 1;
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await new Promise((r) => setTimeout(r, Math.max(1, Math.min(delay, remaining))));
     }
   }
   throw new Error(`server did not become ready on 127.0.0.1:${port}${healthPath} within ${timeoutMs}ms (${lastErr})`);
@@ -432,10 +570,13 @@ function killProcessTree(child) {
   }
 }
 
-async function runBrowserCheck(pw, targetUrl, checks) {
+async function runBrowserCheck(pw, targetUrl, checks, profile = null) {
   let browser;
+  const browserTiming = { launches: 0, navigations: 0, snapshots: 0, closed: false };
+  if (profile) profile.browser = browserTiming;
   try {
-    browser = await pw.chromium.launch({ headless: true });
+    browser = await measured(profile, "browser-launch", () => pw.chromium.launch({ headless: true }));
+    browserTiming.launches += 1;
     const page = await browser.newPage();
     const consoleErrors = [];
     const networkErrors = [];
@@ -511,14 +652,18 @@ async function runBrowserCheck(pw, targetUrl, checks) {
     const overflows = [];
     const combinedSnapshot = { textNodes: [], controls: [], images: [] };
     for (const width of [360, 768, 1280]) {
-      await page.setViewportSize({ width, height: 800 });
-      await page.goto(targetUrl, { waitUntil: "load", timeout: 15_000 });
+      await measured(profile, "browser-navigate", async () => {
+        await page.setViewportSize({ width, height: 800 });
+        await page.goto(targetUrl, { waitUntil: "load", timeout: 15_000 });
+      }, { occurrence: width, checkId: `viewport-${width}` });
+      browserTiming.navigations += 1;
       const hasOverflow = await page.evaluate(
         () => document.documentElement.scrollWidth > document.documentElement.clientWidth
       );
       if (hasOverflow) overflows.push(`${width}px`);
       if (width === 360 || width === 1280) {
-        const snap = await snapshotDom();
+        const snap = await measured(profile, "browser-snapshot", () => snapshotDom(), { occurrence: width, nested: true });
+        browserTiming.snapshots += 1;
         combinedSnapshot.textNodes.push(...snap.textNodes);
         combinedSnapshot.controls.push(...snap.controls);
         if (width === 1280) combinedSnapshot.images.push(...snap.images);
@@ -554,13 +699,19 @@ async function runBrowserCheck(pw, targetUrl, checks) {
       detail: `browser check failed: ${err.message}`,
     });
   } finally {
-    if (browser) await browser.close().catch(() => {});
+    if (browser) {
+      await measured(profile, "browser-close", () => browser.close().catch(() => {}));
+      browserTiming.closed = true;
+    }
   }
 }
 
-async function probeServer(opts, checks, pw = null) {
+async function probeServer(opts, checks, pw = null, profile = null) {
   const port = await getFreePort();
   const healthPath = opts.healthPath || "/";
+  const serverTiming = { startupMs: null, readyHttp: null, requests: 0, cleanupMs: null, cleanupOk: false };
+  if (profile) profile.server = serverTiming;
+  const spawnStart = performance.now();
   const child = spawn(opts.startCmd, {
     cwd: opts.dir,
     shell: true,
@@ -570,8 +721,25 @@ async function probeServer(opts, checks, pw = null) {
   });
   let stderrTail = "";
   child.stderr.on("data", (d) => { stderrTail = (stderrTail + d.toString("utf-8")).slice(-1000); });
+  const request = async (...args) => {
+    serverTiming.requests += 1;
+    const start = performance.now();
+    try {
+      return await httpRequest(...args);
+    } finally {
+      profileSpan(profile, "server-request", performance.now() - start, {
+        occurrence: serverTiming.requests,
+        nested: true,
+      });
+    }
+  };
   try {
-    const health = await waitForServer(port, healthPath, child);
+    const health = await measured(profile, "server-startup", () => waitForServer(port, healthPath, child), {
+      checkId: "server-health",
+      meta: undefined,
+    });
+    serverTiming.startupMs = Number((performance.now() - spawnStart).toFixed(3));
+    serverTiming.readyHttp = health.status;
     const okHealth = health.status >= 200 && health.status < 400 && !STACK_TRACE_RE.test(health.body);
     checks.push({
       id: "server-health",
@@ -582,9 +750,10 @@ async function probeServer(opts, checks, pw = null) {
 
     // Malformed JSON probe: must not 500 or leak stack traces
     const jsonPath = opts.malformedJsonPath || opts.protectedPath || healthPath;
-    const bad = await httpRequest(port, "POST", jsonPath, "{not-valid-json", {
-      "Content-Type": "application/json",
-    });
+    const bad = await measured(profile, "server-malformed-json", () =>
+      request(port, "POST", jsonPath, "{not-valid-json", {
+        "Content-Type": "application/json",
+      }), { checkId: "server-malformed-json" });
     const okMalformed = bad.status !== 500 && !STACK_TRACE_RE.test(bad.body);
     checks.push({
       id: "server-malformed-json",
@@ -595,7 +764,8 @@ async function probeServer(opts, checks, pw = null) {
 
     // Protected route probe: unauthenticated access must return 401 or 403
     if (opts.protectedPath) {
-      const unauth = await httpRequest(port, "GET", opts.protectedPath);
+      const unauth = await measured(profile, "server-auth-guard", () =>
+        request(port, "GET", opts.protectedPath), { checkId: "server-auth-guard" });
       const okAuth = unauth.status === 401 || unauth.status === 403;
       checks.push({
         id: "server-auth-guard",
@@ -614,7 +784,7 @@ async function probeServer(opts, checks, pw = null) {
       const fuzzFails = [];
       for (const p of opts.fuzzPaths) {
         for (const payload of payloads) {
-          const res = await httpRequest(port, "POST", p, payload.body, { "Content-Type": "application/json" });
+          const res = await request(port, "POST", p, payload.body, { "Content-Type": "application/json" });
           const ctype = String(res.headers["content-type"] || "").toLowerCase();
           const htmlSniffable = ctype === "" || ctype.includes("text/html") || ctype.includes("application/xhtml+xml");
           if (res.status >= 500) {
@@ -645,7 +815,7 @@ async function probeServer(opts, checks, pw = null) {
           detail: `idorProbe.resourcePathTemplate must contain "{id}" (got ${ip.resourcePathTemplate})`,
         });
       } else {
-        const created = await httpRequest(
+        const created = await request(
           port,
           ip.method || "POST",
           ip.createPath,
@@ -665,7 +835,7 @@ async function probeServer(opts, checks, pw = null) {
           });
         } else {
           const targetPath = ip.resourcePathTemplate.replace("{id}", encodeURIComponent(String(createdId)));
-          const ownerCheck = await httpRequest(port, "GET", targetPath, null, ip.userAHeaders || {});
+          const ownerCheck = await request(port, "GET", targetPath, null, ip.userAHeaders || {});
           if (ownerCheck.status < 200 || ownerCheck.status >= 300) {
             checks.push({
               id: "server-idor",
@@ -676,7 +846,7 @@ async function probeServer(opts, checks, pw = null) {
             const methods = Array.isArray(ip.probeMethods) && ip.probeMethods.length > 0 ? ip.probeMethods : ["GET", "DELETE"];
             const idorFails = [];
             for (const m of methods) {
-              const cross = await httpRequest(port, m, targetPath, null, ip.userBHeaders || {});
+              const cross = await request(port, m, targetPath, null, ip.userBHeaders || {});
               const blocked = cross.status === 401 || cross.status === 403 || cross.status === 404 || cross.status === 405;
               if (!blocked) {
                 idorFails.push(`User B ${m} ${targetPath} -> HTTP ${cross.status} (expected 401/403/404)`);
@@ -704,7 +874,11 @@ async function probeServer(opts, checks, pw = null) {
       detail: `${err.message}${stderrTail ? ` | stderr: ${stderrTail.trim()}` : ""}`,
     });
   } finally {
+    const cleanupStart = performance.now();
     killProcessTree(child);
+    serverTiming.cleanupMs = Number((performance.now() - cleanupStart).toFixed(3));
+    serverTiming.cleanupOk = true;
+    profileSpan(profile, "server-cleanup", serverTiming.cleanupMs, { checkId: "server-cleanup" });
   }
 }
 
@@ -713,6 +887,7 @@ function parseArgs(argv) {
     dir: ".",
     contract: null,
     out: null,
+    profile: null,
     testCmd: null,
     buildCmd: null,
     startCmd: null,
@@ -733,6 +908,7 @@ function parseArgs(argv) {
     if (arg === "--dir") { opts.dir = next; i++; }
     else if (arg === "--contract") { opts.contract = next; i++; }
     else if (arg === "--out") { opts.out = next; i++; }
+    else if (arg === "--profile") { opts.profile = next; i++; }
     else if (arg === "--test-cmd") { opts.testCmd = next; i++; }
     else if (arg === "--build-cmd") { opts.buildCmd = next; i++; }
     else if (arg === "--start-cmd") { opts.startCmd = next; i++; }
@@ -752,6 +928,7 @@ function usage() {
     "  --dir <path>                Project directory (default: .)",
     "  --contract <path>           Contract JSON path (default: <dir>/one-shot-work/contract.json)",
     "  --out <path>                Receipt output path (default: <dir>/one-shot-work/GATE-RECEIPT.json)",
+    "  --profile <path>            Write an opt-in JSON timing profile (fresh file, outside the project)",
     "  --check-receipt             Fast tamper/freshness check of existing GATE-RECEIPT.json against treeHash",
     "  --test-cmd <cmd>            Test command to execute",
     "  --build-cmd <cmd>           Build command to execute",
@@ -764,6 +941,246 @@ function usage() {
   ].join("\n");
 }
 
+/**
+ * Shared structural checks (G5). Each returns null when not configured, so the
+ * receipt keeps exactly the check IDs the contract asks for.
+ */
+function deliverablesCheck(root, contract) {
+  if (!Array.isArray(contract?.deliverables) || contract.deliverables.length === 0) return null;
+  const badDeliverables = [];
+  const realRoot = fs.realpathSync(root);
+  for (const rel of contract.deliverables) {
+    const full = path.resolve(root, String(rel));
+    if (!fs.existsSync(full)) {
+      badDeliverables.push(String(rel));
+      continue;
+    }
+    let realFull;
+    try {
+      realFull = fs.realpathSync(full);
+    } catch {
+      badDeliverables.push(String(rel));
+      continue;
+    }
+    if (!isInsideRoot(realRoot, realFull) || !fs.statSync(realFull).isFile()) {
+      badDeliverables.push(String(rel));
+    }
+  }
+  return {
+    id: "deliverables",
+    status: badDeliverables.length === 0 ? "PASS" : "FAIL",
+    detail: badDeliverables.length === 0
+      ? `${contract.deliverables.length}/${contract.deliverables.length} deliverable(s) present on disk`
+      : `missing or invalid deliverable(s): ${badDeliverables.join(", ")}`,
+  };
+}
+
+function symlinkCheck(issues) {
+  if (!issues || issues.length === 0) return null;
+  return { id: "symlink-safety", status: "FAIL", detail: issues.slice(0, 3).join("; ") };
+}
+
+function diffScopeCheck(contract, baseline, baselineError, digestsByRel) {
+  const configured = Array.isArray(contract?.allowedFiles) || Array.isArray(contract?.protectedFiles);
+  if (!configured) return null;
+  if (baselineError) return { id: "diff-scope", status: "FAIL", detail: baselineError };
+  if (!baseline || !baseline.files) {
+    return {
+      id: "diff-scope",
+      status: "FAIL",
+      detail: "allowedFiles/protectedFiles configured but one-shot-work/baseline.json is missing",
+    };
+  }
+  const normRel = (p) => path.posix.normalize(String(p).replace(/\\/g, "/")).replace(/^\.\//, "");
+  const allowed = Array.isArray(contract.allowedFiles) ? new Set(contract.allowedFiles.map(normRel)) : null;
+  const protectedSet = new Set((contract.protectedFiles || []).map(normRel));
+  const violations = [];
+  for (const [rel, origSha] of Object.entries(baseline.files)) {
+    const curSha = digestsByRel.get(rel);
+    const changed = curSha !== origSha;
+    if (changed && protectedSet.has(rel)) violations.push(`protected file modified: ${rel}`);
+    else if (changed && allowed && !allowed.has(rel)) violations.push(`unwhitelisted edit: ${rel}`);
+  }
+  for (const rel of digestsByRel.keys()) {
+    if (!(rel in baseline.files)) {
+      if (protectedSet.has(rel)) violations.push(`protected file created: ${rel}`);
+      else if (allowed && !allowed.has(rel)) violations.push(`unwhitelisted new file: ${rel}`);
+    }
+  }
+  return {
+    id: "diff-scope",
+    status: violations.length === 0 ? "PASS" : "FAIL",
+    detail: violations.length === 0
+      ? "all changes stay within allowedFiles / protectedFiles stay byte-identical"
+      : violations.slice(0, 3).join("; "),
+  };
+}
+
+function testFloorCheck(contract, baseline, baselineError, actual) {
+  const configured = typeof contract?.minTestCount === "number" || typeof contract?.minTestDelta === "number";
+  if (!configured) return null;
+  if (typeof contract.minTestDelta === "number" && (baselineError || typeof baseline?.testCount !== "number")) {
+    return {
+      id: "test-count-floor",
+      status: "FAIL",
+      detail: baselineError || "minTestDelta configured but one-shot-work/baseline.json (testCount) is missing",
+    };
+  }
+  const required = Math.max(
+    typeof contract.minTestCount === "number" ? contract.minTestCount : 0,
+    (typeof baseline?.testCount === "number" ? baseline.testCount : 0) +
+      (typeof contract.minTestDelta === "number" ? contract.minTestDelta : 0)
+  );
+  return {
+    id: "test-count-floor",
+    status: actual >= required ? "PASS" : "FAIL",
+    detail: `${actual} non-commented test definition(s) found (required >= ${required})`,
+  };
+}
+
+/** A pre-command failure survives; a later failure replaces an earlier pass. */
+function mergeCheck(pre, post) {
+  if (!pre) return post;
+  if (!post) return pre;
+  if (pre.status === "FAIL" && post.status !== "FAIL") return pre;
+  if (post.status === "FAIL") return post;
+  return pre;
+}
+
+function relOf(root, full) {
+  return path.relative(root, full).split(path.sep).join("/");
+}
+
+function countTestsInText(stripped, ext) {
+  if (ext === ".py") {
+    const m = stripped.match(/^\s*(?:async\s+)?def\s+test_\w+\s*\(/gm);
+    return m ? m.length : 0;
+  }
+  const noStrings = stripJsStrings(stripped);
+  const m = noStrings.match(/(?:^|[^\w$.])(?:test|it)(?:\.only)?\s*\(/gm);
+  return m ? m.length : 0;
+}
+
+/**
+ * Pre-command content scan: only run when at least one command or probe could
+ * write, so a legitimate fix is not certified by post-command bytes alone and an
+ * earlier failure is retained. Read-only trees skip this pass.
+ */
+function scanTextOnly(root, files) {
+  const secretHits = [];
+  const placeholderHits = [];
+  let bytesRead = 0;
+  for (const file of files) {
+    const ext = path.extname(file).toLowerCase();
+    if (!CODE_AND_CONFIG_EXTS.has(ext)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    if (stat.size > MAX_SCAN_FILE_BYTES) continue;
+    let raw;
+    try {
+      raw = fs.readFileSync(file, "utf-8");
+    } catch {
+      continue;
+    }
+    bytesRead += Buffer.byteLength(raw, "utf-8");
+    const rel = relOf(root, file);
+    // Fast path: if the raw bytes contain no secret-shaped token, no stripped
+    // form can contain one (stripping only removes characters). This skips the
+    // expensive comment parser on the overwhelmingly common benign file.
+    if (SECRET_RE.test(raw)) {
+      const m = SECRET_RE.exec(stripComments(raw, ext));
+      if (m) secretHits.push(`${rel}: ${m[0].slice(0, 12)}...`);
+    }
+    if (ext === ".html" || ext === ".htm") {
+      const vis = visibleHtmlText(raw);
+      for (const phrase of BANNED_HTML_PHRASES) {
+        if (vis.includes(phrase)) placeholderHits.push(`${rel}: "${phrase}"`);
+      }
+    }
+  }
+  return { secretHits, placeholderHits, bytesRead };
+}
+
+/**
+ * Final stable pass: enumerate once, read each file once as bytes, compute the
+ * per-file SHA-256 (and the receipt tree hash from those same bytes), decode only
+ * for the checks that need text, and count tests from the same decoded text.
+ * Extras (contract, baseline) are appended after the file list in the original order.
+ */
+function readHashScan(root, files, { contractPath, baselinePath }) {
+  const digests = new Map();
+  const secretHits = [];
+  const placeholderHits = [];
+  const errors = [];
+  let envFiles = 0;
+  let testCount = 0;
+  let bytesRead = 0;
+  const hash = crypto.createHash("sha256");
+  for (const file of files) {
+    const rel = relOf(root, file);
+    let bytes;
+    try {
+      bytes = fs.readFileSync(file);
+    } catch (err) {
+      errors.push(`unreadable during verification: ${rel} (${err.code || err.message})`);
+      continue;
+    }
+    digests.set(rel, crypto.createHash("sha256").update(bytes).digest("hex"));
+    hash.update(rel + "\0" + digests.get(rel) + "\n");
+    const ext = path.extname(file).toLowerCase();
+    if (path.basename(file) === ".env") envFiles += 1;
+    if (!CODE_AND_CONFIG_EXTS.has(ext) || bytes.length > MAX_SCAN_FILE_BYTES) continue;
+    bytesRead += bytes.length;
+    const raw = bytes.toString("utf-8");
+    const stripped = SECRET_RE.test(raw) ? stripComments(raw, ext) : raw;
+    const m = SECRET_RE.exec(stripped);
+    if (m) secretHits.push(`${rel}: ${m[0].slice(0, 12)}...`);
+    if (ext === ".html" || ext === ".htm") {
+      const vis = visibleHtmlText(raw);
+      for (const phrase of BANNED_HTML_PHRASES) {
+        if (vis.includes(phrase)) placeholderHits.push(`${rel}: "${phrase}"`);
+      }
+    }
+    if (TEST_FILE_RE.test(rel) && [".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".py"].includes(ext)) {
+      // Test counting must always see comment-stripped text, independent of the
+      // secret fast path (a commented-out test must not count).
+      testCount += countTestsInText(stripComments(raw, ext), ext);
+    }
+  }
+  const extras = [];
+  for (const [label, p] of [["contract", contractPath], ["baseline", baselinePath]]) {
+    if (!p) continue;
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        const bytes = fs.readFileSync(p);
+        extras.push({ label, path: p, bytes });
+      }
+    } catch (err) {
+      errors.push(`unreadable ${label} during verification (${err.code || err.message})`);
+    }
+  }
+  for (const extra of extras) {
+    hash.update(path.relative(root, extra.path).replace(/\\/g, "/") + "\0" +
+      crypto.createHash("sha256").update(extra.bytes).digest("hex") + "\n");
+  }
+  return {
+    treeHash: hash.digest("hex"),
+    fileCount: files.length,
+    digests,
+    secretHits,
+    placeholderHits,
+    envFiles,
+    testCount,
+    errors,
+    bytesRead,
+    extras,
+  };
+}
+
 export async function runVerify(rawOpts) {
   const root = path.resolve(rawOpts.dir || ".");
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
@@ -773,12 +1190,19 @@ export async function runVerify(rawOpts) {
   const contractPath = rawOpts.contract
     ? path.resolve(rawOpts.contract)
     : path.join(root, "one-shot-work", "contract.json");
+  const outPath = rawOpts.out
+    ? path.resolve(rawOpts.out)
+    : path.join(root, "one-shot-work", "GATE-RECEIPT.json");
+  const profile = startProfile(rawOpts.profile ?? null, { root, contractPath, outPath });
+  try {
   let contract = null;
   const checks = [];
 
+  let preContractBytes = null;
   if (fs.existsSync(contractPath)) {
     try {
-      contract = JSON.parse(fs.readFileSync(contractPath, "utf-8"));
+      preContractBytes = fs.readFileSync(contractPath);
+      contract = JSON.parse(preContractBytes.toString("utf-8"));
       checks.push({ id: "contract-parse", status: "PASS", detail: `loaded ${path.relative(root, contractPath)}` });
     } catch (err) {
       checks.push({ id: "contract-parse", status: "FAIL", detail: `invalid JSON in ${contractPath}: ${err.message}` });
@@ -798,122 +1222,59 @@ export async function runVerify(rawOpts) {
     skipBrowser: Boolean(rawOpts.skipBrowser),
   };
 
+  const hasWriters = Boolean(
+    (Array.isArray(contract?.criteria) && contract.criteria.length > 0) ||
+    opts.buildCmd || opts.testCmd || opts.startCmd
+  );
+  // A digest-based pre-check needs the pre-command inventory. A read-only tree
+  // with no such check needs exactly one walk, in the final phase.
+  const wantsPreDigests = Array.isArray(contract?.allowedFiles) || Array.isArray(contract?.protectedFiles) ||
+    typeof contract?.minTestCount === "number" || typeof contract?.minTestDelta === "number";
+  const needPreWalk = hasWriters || wantsPreDigests;
   const symlinkIssues = [];
-  const allFiles = walkFiles(root, symlinkIssues);
-  if (symlinkIssues.length > 0) {
-    checks.push({
-      id: "symlink-safety",
-      status: "FAIL",
-      detail: symlinkIssues.slice(0, 3).join("; "),
-    });
-  }
+  const preFiles = needPreWalk ? measuredSync(profile, "walk", () => walkFiles(root, symlinkIssues)) : null;
+  if (profile && preFiles) profile.counters.files = preFiles.length;
 
-  // 1. Deliverables exist on disk as regular files inside project root (V6, realpath-safe)
-  if (Array.isArray(contract?.deliverables) && contract.deliverables.length > 0) {
-    const badDeliverables = [];
-    const realRoot = fs.realpathSync(root);
-    for (const rel of contract.deliverables) {
-      const full = path.resolve(root, String(rel));
-      if (!fs.existsSync(full)) {
-        badDeliverables.push(String(rel));
-        continue;
-      }
-      let realFull;
-      try {
-        realFull = fs.realpathSync(full);
-      } catch {
-        badDeliverables.push(String(rel));
-        continue;
-      }
-      if (!isInsideRoot(realRoot, realFull) || !fs.statSync(realFull).isFile()) {
-        badDeliverables.push(String(rel));
-      }
-    }
-    checks.push({
-      id: "deliverables",
-      status: badDeliverables.length === 0 ? "PASS" : "FAIL",
-      detail: badDeliverables.length === 0
-        ? `${contract.deliverables.length}/${contract.deliverables.length} deliverable(s) present on disk`
-        : `missing or invalid deliverable(s): ${badDeliverables.join(", ")}`,
-    });
-  }
-
-  // Slice 2: Brownfield diff-scope & test-count floor
+  // Pre-command inventory checks: structural findings are retained, not reset.
+  const preChecks = [needPreWalk ? symlinkCheck(symlinkIssues) : null, deliverablesCheck(root, contract)];
   const baselinePath = path.join(root, "one-shot-work", "baseline.json");
   let baseline = null;
   let baselineError = null;
+  let baselineBytes = null;
   if (fs.existsSync(baselinePath)) {
     try {
-      baseline = JSON.parse(fs.readFileSync(baselinePath, "utf-8"));
+      baselineBytes = fs.readFileSync(baselinePath);
+      baseline = JSON.parse(baselineBytes.toString("utf-8"));
     } catch (err) {
       baselineError = `invalid JSON in baseline.json: ${err.message}`;
     }
   }
-  const normRel = (p) => path.posix.normalize(String(p).replace(/\\/g, "/")).replace(/^\.\//, "");
-
-  if (Array.isArray(contract?.allowedFiles) || Array.isArray(contract?.protectedFiles)) {
-    if (baselineError) {
-      checks.push({ id: "diff-scope", status: "FAIL", detail: baselineError });
-    } else if (!baseline || !baseline.files) {
-      checks.push({
-        id: "diff-scope",
-        status: "FAIL",
-        detail: "allowedFiles/protectedFiles configured but one-shot-work/baseline.json is missing",
-      });
-    } else {
-      const allowed = Array.isArray(contract.allowedFiles)
-        ? new Set(contract.allowedFiles.map(normRel))
-        : null;
-      const protectedSet = new Set((contract.protectedFiles || []).map(normRel));
-      const currentMap = new Map(allFiles.map((f) => [path.relative(root, f).replace(/\\/g, "/"), sha256File(f)]));
-      const violations = [];
-      for (const [rel, origSha] of Object.entries(baseline.files)) {
-        const curSha = currentMap.get(rel);
-        const changed = curSha !== origSha;
-        if (changed && protectedSet.has(rel)) violations.push(`protected file modified: ${rel}`);
-        else if (changed && allowed && !allowed.has(rel)) violations.push(`unwhitelisted edit: ${rel}`);
-      }
-      for (const rel of currentMap.keys()) {
-        if (!(rel in baseline.files)) {
-          if (protectedSet.has(rel)) violations.push(`protected file created: ${rel}`);
-          else if (allowed && !allowed.has(rel)) violations.push(`unwhitelisted new file: ${rel}`);
-        }
-      }
-      checks.push({
-        id: "diff-scope",
-        status: violations.length === 0 ? "PASS" : "FAIL",
-        detail: violations.length === 0
-          ? "all changes stay within allowedFiles / protectedFiles stay byte-identical"
-          : violations.slice(0, 3).join("; "),
-      });
+  if (wantsPreDigests && preFiles) {
+    if (Array.isArray(contract?.allowedFiles) || Array.isArray(contract?.protectedFiles)) {
+      const preDigests = new Map(preFiles.map((f) => [relOf(root, f), sha256File(f)]));
+      preChecks.push(diffScopeCheck(contract, baseline, baselineError, preDigests));
+    }
+    if (typeof contract?.minTestCount === "number" || typeof contract?.minTestDelta === "number") {
+      preChecks.push(testFloorCheck(contract, baseline, baselineError, countTestDefinitions(root, preFiles)));
     }
   }
-
-  if (typeof contract?.minTestCount === "number" || typeof contract?.minTestDelta === "number") {
-    if (typeof contract.minTestDelta === "number" && (baselineError || typeof baseline?.testCount !== "number")) {
-      checks.push({
-        id: "test-count-floor",
-        status: "FAIL",
-        detail: baselineError || "minTestDelta configured but one-shot-work/baseline.json (testCount) is missing",
-      });
-    } else {
-      const required = Math.max(
-        typeof contract.minTestCount === "number" ? contract.minTestCount : 0,
-        (typeof baseline?.testCount === "number" ? baseline.testCount : 0) +
-          (typeof contract.minTestDelta === "number" ? contract.minTestDelta : 0)
-      );
-      const actual = countTestDefinitions(root, allFiles);
-      checks.push({
-        id: "test-count-floor",
-        status: actual >= required ? "PASS" : "FAIL",
-        detail: `${actual} non-commented test definition(s) found (required >= ${required})`,
-      });
-    }
+  const preById = new Map();
+  for (const check of preChecks) {
+    if (!check) continue;
+    checks.push(check);
+    preById.set(check.id, check);
   }
+
+  // Content checks before commands only when something could write. A read-only
+  // tree needs exactly one pass and cannot clear an earlier failure.
+  const preContent = hasWriters && preFiles
+    ? measuredSync(profile, "pre-content-scan", () => scanTextOnly(root, preFiles))
+    : null;
 
   // 2. Contract acceptance criteria commands
   if (Array.isArray(contract?.criteria)) {
-    for (const item of contract.criteria) {
+    for (let __i = 0; __i < contract.criteria.length; __i++) {
+      const item = contract.criteria[__i];
       if (!item || typeof item !== "object" || typeof item.check !== "string" || !item.check.trim()) {
         checks.push({
           id: `criterion-${item?.id || "unnamed"}`,
@@ -922,7 +1283,10 @@ export async function runVerify(rawOpts) {
         });
         continue;
       }
-      const r = runShell(item.check, root);
+      const r = measuredSync(profile, "criterion", () => runShell(item.check, root, 120_000, profile), {
+        occurrence: __i + 1,
+        checkId: `criterion-${item.id || "unnamed"}`,
+      });
       checks.push({
         id: `criterion-${item.id || "unnamed"}`,
         status: r.exitCode === 0 ? "PASS" : "FAIL",
@@ -935,7 +1299,7 @@ export async function runVerify(rawOpts) {
 
   // 3. Project build & test commands
   if (opts.buildCmd) {
-    const r = runShell(opts.buildCmd, root);
+    const r = measuredSync(profile, "build", () => runShell(opts.buildCmd, root, 120_000, profile));
     checks.push({
       id: "build",
       status: r.exitCode === 0 ? "PASS" : "FAIL",
@@ -945,7 +1309,7 @@ export async function runVerify(rawOpts) {
     });
   }
   if (opts.testCmd) {
-    const r = runShell(opts.testCmd, root);
+    const r = measuredSync(profile, "tests", () => runShell(opts.testCmd, root, 120_000, profile));
     checks.push({
       id: "tests",
       status: r.exitCode === 0 ? "PASS" : "FAIL",
@@ -958,21 +1322,70 @@ export async function runVerify(rawOpts) {
   // Load optional Playwright once if browser check is enabled
   let pw = null;
   if (!opts.skipBrowser) {
-    try { pw = await import("playwright"); } catch { pw = null; }
+    pw = await measured(profile, "playwright-import", async () => {
+      try { return await import("playwright"); } catch { return null; }
+    });
   }
 
   // 4. Live server probe (also runs fuzz/IDOR + Playwright against live URL if available)
   if (opts.startCmd) {
-    await probeServer(opts, checks, pw);
+    await probeServer(opts, checks, pw, profile);
   }
 
-  // 5. Static security & hygiene checks (.env at root or nested, secrets, visible HTML placeholders)
+  // 5. Final phase: every writer has run. Enumerate again, read each file once,
+  // and resolve receipt checks against the final tree.
+  const postSymlink = [];
+  const postFiles = walkFiles(root, postSymlink);
+  const pass = measuredSync(profile, "final-pass", () =>
+    readHashScan(root, postFiles, { contractPath, baselinePath }));
+  if (profile) {
+    profile.counters.files = postFiles.length;
+    profile.counters.bytesScanned = pass.bytesRead;
+  }
+
+  const stability = [...pass.errors];
+  const contractBytesFinal = fs.existsSync(contractPath) && fs.statSync(contractPath).isFile()
+    ? fs.readFileSync(contractPath) : null;
+  if ((preContractBytes === null) !== (contractBytesFinal === null) ||
+      (preContractBytes && contractBytesFinal && !preContractBytes.equals(contractBytesFinal))) {
+    stability.push("contract.json changed during verification");
+  }
+  const baselineBytesFinal = fs.existsSync(baselinePath) && fs.statSync(baselinePath).isFile()
+    ? fs.readFileSync(baselinePath) : null;
+  if ((baselineBytes === null) !== (baselineBytesFinal === null) ||
+      (baselineBytes && baselineBytesFinal && !baselineBytes.equals(baselineBytesFinal))) {
+    stability.push("baseline.json changed during verification");
+  }
+
+  const postChecks = [
+    symlinkCheck(postSymlink),
+    deliverablesCheck(root, contract),
+    Array.isArray(contract?.allowedFiles) || Array.isArray(contract?.protectedFiles)
+      ? diffScopeCheck(contract, baseline, baselineError, pass.digests) : null,
+    typeof contract?.minTestCount === "number" || typeof contract?.minTestDelta === "number"
+      ? testFloorCheck(contract, baseline, baselineError, pass.testCount) : null,
+  ];
+  for (const post of postChecks) {
+    if (!post) continue;
+    const pre = preById.get(post.id);
+    if (!pre) {
+      // A check that only the final tree can trip (for example a symlink created
+      // by the build) is inserted in its canonical position.
+      const anchor = checks.findIndex((c) => c.id === "contract-parse");
+      checks.splice(anchor + 1, 0, post);
+      preById.set(post.id, post);
+      continue;
+    }
+    const merged = mergeCheck(pre, post);
+    pre.status = merged.status;
+    pre.detail = merged.detail;
+  }
+
   const gitignorePath = path.join(root, ".gitignore");
   const gitignoreText = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf-8") : "";
-  const envFiles = allFiles.filter((f) => path.basename(f) === ".env");
   const envIgnored = gitignoreIgnoresEnv(gitignoreText);
-  if (envFiles.length > 0 && !envIgnored) {
-    const rels = envFiles.map((f) => path.relative(root, f).replace(/\\/g, "/"));
+  if (pass.envFiles > 0 && !envIgnored) {
+    const rels = postFiles.filter((f) => path.basename(f) === ".env").map((f) => relOf(root, f));
     checks.push({
       id: "env-gitignore",
       status: "FAIL",
@@ -982,47 +1395,32 @@ export async function runVerify(rawOpts) {
     checks.push({
       id: "env-gitignore",
       status: "PASS",
-      detail: envFiles.length > 0 ? ".env is ignored by .gitignore" : "no unignored .env in project",
+      detail: pass.envFiles > 0 ? ".env is ignored by .gitignore" : "no unignored .env in project",
     });
   }
 
-  const secretHits = [];
-  const placeholderHits = [];
-  for (const file of allFiles) {
-    const ext = path.extname(file).toLowerCase();
-    const rel = path.relative(root, file).replace(/\\/g, "/");
-    if (CODE_AND_CONFIG_EXTS.has(ext)) {
-      if (fs.statSync(file).size > MAX_SCAN_FILE_BYTES) continue;
-      const raw = fs.readFileSync(file, "utf-8");
-      const stripped = stripComments(raw, ext);
-      const m = SECRET_RE.exec(stripped);
-      if (m) secretHits.push(`${rel}: ${m[0].slice(0, 12)}...`);
-      if (ext === ".html" || ext === ".htm") {
-        const vis = visibleHtmlText(raw);
-        for (const phrase of BANNED_HTML_PHRASES) {
-          if (vis.includes(phrase)) placeholderHits.push(`${rel}: "${phrase}"`);
-        }
-      }
-    }
-  }
-
+  const secretFail = (preContent && preContent.secretHits.length > 0) || pass.secretHits.length > 0;
+  const secretDetail = preContent && preContent.secretHits.length > 0
+    ? `secret literal(s) found before commands: ${preContent.secretHits.slice(0, 3).join("; ")}`
+    : `secret literal(s) found: ${pass.secretHits.slice(0, 3).join("; ")}`;
   checks.push({
     id: "secrets-scan",
-    status: secretHits.length === 0 ? "PASS" : "FAIL",
-    detail: secretHits.length === 0
-      ? `no secret literals found across ${allFiles.length} file(s)`
-      : `secret literal(s) found: ${secretHits.slice(0, 3).join("; ")}`,
+    status: secretFail ? "FAIL" : "PASS",
+    detail: secretFail ? secretDetail : `no secret literals found across ${postFiles.length} file(s)`,
   });
 
+  const placeholderFail = (preContent && preContent.placeholderHits.length > 0) || pass.placeholderHits.length > 0;
+  const placeholderDetail = preContent && preContent.placeholderHits.length > 0
+    ? `banned placeholder(s) found before commands: ${preContent.placeholderHits.slice(0, 3).join("; ")}`
+    : `banned placeholder(s) in visible HTML: ${pass.placeholderHits.slice(0, 3).join("; ")}`;
   checks.push({
     id: "placeholders-scan",
-    status: placeholderHits.length === 0 ? "PASS" : "FAIL",
-    detail: placeholderHits.length === 0
-      ? "no banned placeholder copy in visible HTML"
-      : `banned placeholder(s) in visible HTML: ${placeholderHits.slice(0, 3).join("; ")}`,
+    status: placeholderFail ? "FAIL" : "PASS",
+    detail: placeholderFail ? placeholderDetail : "no banned placeholder copy in visible HTML",
   });
 
   // 6. Optional browser check (for static HTML when no live server ran)
+  const __browserStart = profile ? performance.now() : 0;
   if (!opts.skipBrowser) {
     if (!pw) {
       checks.push({
@@ -1031,9 +1429,9 @@ export async function runVerify(rawOpts) {
         detail: "playwright not installed in this environment",
       });
     } else if (!opts.startCmd) {
-      const indexHtml = allFiles.find((f) => path.basename(f).toLowerCase() === "index.html");
+      const indexHtml = postFiles.find((f) => path.basename(f).toLowerCase() === "index.html");
       if (indexHtml) {
-        await runBrowserCheck(pw, pathToFileURL(indexHtml).href, checks);
+        await runBrowserCheck(pw, pathToFileURL(indexHtml).href, checks, profile);
       } else {
         checks.push({
           id: "browser-check",
@@ -1043,8 +1441,19 @@ export async function runVerify(rawOpts) {
       }
     }
   }
+  profileSpan(profile, "static-browser", performance.now() - __browserStart, { skipped: Boolean(opts.skipBrowser) });
 
-  const { treeHash, fileCount } = computeTreeHash(root, { contractPath });
+  if (stability.length > 0) {
+    checks.push({
+      id: "input-stability",
+      status: "FAIL",
+      detail: stability.slice(0, 3).join("; "),
+    });
+  }
+
+  const treeHash = pass.treeHash;
+  const fileCount = pass.fileCount;
+
   const summary = {
     pass: checks.filter((c) => c.status === "PASS").length,
     fail: checks.filter((c) => c.status === "FAIL").length,
@@ -1061,37 +1470,63 @@ export async function runVerify(rawOpts) {
     checks,
   };
 
-  const outPath = rawOpts.out
-    ? path.resolve(rawOpts.out)
-    : path.join(root, "one-shot-work", "GATE-RECEIPT.json");
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, JSON.stringify(receipt, null, 2) + "\n", "utf-8");
+  measuredSync(profile, "receipt-write", () => {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify(receipt, null, 2) + "\n", "utf-8");
+  });
 
+  const finished = profile ? finishProfile(profile, { complete: true }) : null;
+  if (finished && finished.writeError) {
+    throw profileError(`profile write failed: ${finished.writeError}`, "PROFILE_WRITE");
+  }
   return { receipt, outPath };
+  } catch (err) {
+    if (profile) finishProfile(profile, { complete: false, error: err.message });
+    throw err;
+  }
 }
 
-async function main() {
+export async function runVerifyCli(argv) {
   let opts;
   try {
-    opts = parseArgs(process.argv.slice(2));
+    opts = parseArgs(argv);
   } catch (err) {
     console.error(`ERROR: ${err.message}`);
     console.error(usage());
-    process.exit(2);
+    return 2;
   }
   if (opts.help) {
     console.log(usage());
-    process.exit(0);
+    return 0;
   }
   if (opts.checkReceipt) {
     const root = path.resolve(opts.dir || ".");
-    const r = checkReceipt(root, opts.out, { contractPath: opts.contract });
+    const contractPath = opts.contract
+      ? path.resolve(opts.contract)
+      : path.join(root, "one-shot-work", "contract.json");
+    const receiptPath = opts.out
+      ? path.resolve(opts.out)
+      : path.join(root, "one-shot-work", "GATE-RECEIPT.json");
+    let profile;
+    try {
+      profile = startProfile(opts.profile ?? null, { root, contractPath, outPath: receiptPath });
+    } catch (err) {
+      console.error(`ERROR: ${err.message}`);
+      return 2;
+    }
+    const r = measuredSync(profile, "receipt-validate", () =>
+      checkReceipt(root, opts.out, { contractPath: opts.contract, profile }), { checkId: "check-receipt" });
+    const finished = profile ? finishProfile(profile, { complete: true }) : null;
+    if (finished && finished.writeError) {
+      console.error(`ERROR: profile write failed: ${finished.writeError}`);
+      return 2;
+    }
     if (r.ok) {
       console.log(`RECEIPT: ${r.code} — ${r.detail}`);
-      process.exit(0);
+      return 0;
     }
     console.error(`RECEIPT: ${r.code} — ${r.detail}`);
-    process.exit(1);
+    return 1;
   }
   try {
     const { receipt, outPath } = await runVerify(opts);
@@ -1099,10 +1534,10 @@ async function main() {
       console.log(`${c.status.padEnd(7)} ${c.id}: ${c.detail}`);
     }
     console.log(`GATE: ${receipt.status} (${receipt.summary.pass} pass, ${receipt.summary.fail} fail, ${receipt.summary.skipped} skipped, treeHash=${receipt.treeHash.slice(0, 12)}) -> ${outPath}`);
-    process.exit(receipt.status === "PASS" ? 0 : 1);
+    return receipt.status === "PASS" ? 0 : 1;
   } catch (err) {
     console.error(`ERROR: ${err.message}`);
-    process.exit(2);
+    return 2;
   }
 }
 
@@ -1115,5 +1550,5 @@ function isMainModule(metaUrl) {
   }
 }
 if (isMainModule(import.meta.url)) {
-  main();
+  process.exitCode = await runVerifyCli(process.argv.slice(2));
 }

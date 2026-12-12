@@ -42,7 +42,7 @@ Instead of letting an AI tick `[x]` in markdown and hand you broken code that ta
 git clone https://github.com/HailLucifer666/one-shot.git && cd one-shot
 
 # Auto-detect Claude Code, Cursor, Codex, OpenCode, ZCode, and Antigravity,
-# install one-shot/ v0.3.0, byte-verify every file, and register the Claude Code Stop-Hook:
+# install one-shot/ v0.4.0, byte-verify every file, and register the Claude Code Stop-Hook:
 node bin/one-shot.mjs install --with-hook
 ```
 
@@ -86,7 +86,7 @@ node bin/one-shot.mjs hook-check --dir .
 
 ---
 
-## How `one-shot` v0.3.0 Works
+## How `one-shot` v0.4.0 Works
 
 1. **One Contract, Not Six Markdown Files (`one-shot-work/contract.json`):** Binds every acceptance criterion to an executable check command, plus deliverables, server commands, and optional brownfield `allowedFiles` / `minTestCount` guards.
 2. **Adversarial Domain Packs (Loaded Only When Needed):**
@@ -119,7 +119,7 @@ We publish ties alongside wins so you know exactly where `one-shot` helps and wh
 
 ## Repo Layout
 
-- `one-shot/`: the v0.3.0 skill (`SKILL.md` — 37 lines, `gate.md`, `intake.md`, `modules/{app,web,brownfield,stack}.md`, `templates/contract.json`, `scripts/verify.mjs` + `test_verify.mjs`)
+- `one-shot/`: the v0.4.0 skill (`SKILL.md` — 38 lines, `gate.md`, `intake.md`, `modules/{app,web,brownfield,stack}.md`, `templates/contract.json`, `scripts/verify.mjs` + `test_verify.mjs`)
 - `bin/`: zero-dep Node 20+ CLI (`one-shot.mjs` + `test_cli.mjs`)
 - `package.json`: zero-dependency package manifest (`engines.node >= 20`)
 - `scripts/`: `validate_skill.py`, `audit_history.py`, and their unit/e2e test suites

@@ -40,6 +40,7 @@ jobs:
       - run: node --test bin/test_cli.mjs
       - run: node --test one-shot/scripts/test_verify.mjs
       - run: node --test benchmark-v3/starters/09-notes-app/tests/notes.test.js
+      - run: node --test scripts/perf-v04/test_perf.mjs
       - name: Verify install.sh round-trip
         run: |
           tmp_dir=$(mktemp -d)

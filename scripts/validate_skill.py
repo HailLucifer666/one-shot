@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the one-shot skill folder (v0.3.0). Exit 1 on any problem."""
+"""Validate the one-shot skill folder (v0.4.0). Exit 1 on any problem."""
 import json
 import re
 import subprocess
@@ -11,7 +11,7 @@ PKG_JSON = REPO / "package.json"
 EXPECTED_VERSION = (
     json.loads(PKG_JSON.read_text(encoding="utf-8"))["version"]
     if PKG_JSON.is_file()
-    else "0.3.0"
+    else "0.4.0"
 )
 LINE_LIMIT = 80
 DEPRECATED_ARTIFACTS = ("ASSUMPTIONS.md", "BLOCKERS.md")

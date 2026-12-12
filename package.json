@@ -1,6 +1,6 @@
 {
   "name": "one-shot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Autonomous spec-to-ship AI agent skill with an executable proof gate (zero dependencies).",
   "type": "module",
   "license": "MIT",
@@ -18,7 +18,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test bin/test_cli.mjs one-shot/scripts/test_verify.mjs benchmark-v3/starters/09-notes-app/tests/notes.test.js"
+    "test": "node --test bin/test_cli.mjs one-shot/scripts/test_verify.mjs benchmark-v3/starters/09-notes-app/tests/notes.test.js scripts/perf-v04/test_perf.mjs"
   },
   "repository": {
     "type": "git",

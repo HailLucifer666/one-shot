@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * one-shot CLI (v0.3.0) — zero external dependencies (Node 20+ built-ins only).
+ * one-shot CLI (v0.4.0) — zero external dependencies (Node 20+ built-ins only).
  *
  * Commands:
  *   npx one-shot install    [--target <dir>] [--home <dir>] [--verify] [--with-hook]
@@ -15,12 +15,11 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { checkReceipt, countTestDefinitions, sha256File, walkFiles } from "../one-shot/scripts/verify.mjs";
+import { checkReceipt, countTestDefinitions, runVerifyCli, sha256File, walkFiles } from "../one-shot/scripts/verify.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const SKILL_SRC = path.join(REPO_ROOT, "one-shot");
-const VERIFY_SCRIPT = path.join(SKILL_SRC, "scripts", "verify.mjs");
 const CONTRACT_TEMPLATE = path.join(SKILL_SRC, "templates", "contract.json");
 const VERSION = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf-8")).version;
 
@@ -401,11 +400,6 @@ async function cmdHookCheck(args) {
   return 2;
 }
 
-function cmdVerify(args) {
-  const res = spawnSync(process.execPath, [VERIFY_SCRIPT, ...args], { stdio: "inherit" });
-  return res.status ?? 2;
-}
-
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
@@ -418,7 +412,10 @@ async function main() {
   }
   const [cmd, ...rest] = argv;
   if (cmd === "install") process.exit(cmdInstall(rest));
-  if (cmd === "verify") process.exit(cmdVerify(rest));
+  if (cmd === "verify") {
+    process.exitCode = await runVerifyCli(rest);
+    return;
+  }
   if (cmd === "hook-check") process.exit(await cmdHookCheck(rest));
   if (cmd === "init") process.exit(cmdInit(rest));
   console.error(`ERROR: unknown command '${cmd}'\n`);

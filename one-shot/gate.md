@@ -6,10 +6,11 @@ Honor-system checkboxes do not ship. A run is done **only** when `scripts/verify
 ```sh
 node <skill-dir>/scripts/verify.mjs --dir .
 ```
-It reads `one-shot-work/contract.json` (and accepts CLI overrides `--test-cmd`, `--build-cmd`, `--start-cmd`, `--health-path`, `--protected-path`, `--check-receipt`) and verifies:
+It reads `one-shot-work/contract.json` (and accepts CLI overrides `--test-cmd`, `--build-cmd`, `--start-cmd`, `--health-path`, `--protected-path`, `--check-receipt`, and the opt-in `--profile <path>` timing profile: a fresh file in an existing directory outside the project, written only when requested, never recording commands or file contents) and verifies:
 - Every declared deliverable exists as a regular file inside the project root (no traversal, no escaping/dangling symlinks)
 - Brownfield guards (when configured): `diff-scope` (`allowedFiles` / `protectedFiles` vs `one-shot-work/baseline.json`) and `test-count-floor` (`minTestCount` / `minTestDelta` excluding comments, strings, `.skip`, and `.todo`)
 - Every criterion `check` command, `buildCmd`, and `testCmd` exits `0`
+- After every command and probe finishes, the tree is enumerated again and each file is read once: deliverables, diff scope, test floor, symlinks, `.env`, secrets and placeholders are re-resolved against the final bytes, and a failure seen before the commands is retained. A `contract.json` or `baseline.json` changed mid-run blocks the gate (`input-stability`) because the recorded pass would certify instructions that never ran.
 - Live server (when `startCmd` is set): boots on a random port, `healthPath` returns 2xx/3xx with no stack trace, malformed JSON POST does not 500 or leak stack traces, `protectedPath` rejects unauthenticated callers with `401`/`403`, `fuzzPaths` survive XSS-reflection/SQL-error/5xx fuzzing, and `idorProbe` verifies User-A control 2xx + User-B rejection (`GET`/`DELETE`)
 - No unignored `.env` (root or nested), no hardcoded secret literals in code/config, no banned placeholders in visible HTML
 - Optional Playwright browser audit when installed (console errors, failed 4xx/5xx requests, horizontal overflow at 360/768/1280px, WCAG AA contrast with alpha compositing, dead controls, missing `alt` / unloaded images — otherwise recorded honestly as `SKIPPED`)

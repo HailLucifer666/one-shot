@@ -1,10 +1,10 @@
 ---
 name: one-shot
-version: 0.3.0
+version: 0.4.0
 description: Autonomous spec-to-ship builder with a tamper-proof executable proof gate. Use whenever the user supplies a PRD, MVP, SOW, spec, bug report, or detailed idea and wants a complete, working, machine-verified deliverable in one run with no back-and-forth fixing.
 ---
 
-# one-shot (v0.3.0)
+# one-shot (v0.4.0)
 
 Deliver a finished, working, machine-verified project on the first pass. Spend tokens on executable checks, not boilerplate prose.
 
@@ -23,8 +23,9 @@ Deliver a finished, working, machine-verified project on the first pass. Spend t
 ## 3. Build Loop (Reactive Rigor)
 1. Write failing acceptance tests first (watched-red), then write the smallest code that passes.
 2. Run all tests + build after each logical slice. Keep all earlier tests green.
-3. **Failure-driven escalation:** Stay fast while tests pass. If the **same criterion fails twice consecutively**, escalate: shrink to micro-slices (<=150 changed lines) and write the root-cause diagnosis to `one-shot-work/DIAGNOSIS.md` before the 3rd attempt.
-4. Retry cap: 3 failed attempts on one criterion -> stop, record the blocker in `one-shot-work/DIAGNOSIS.md`, and report `BLOCKED`.
+3. Prefer one focused check over an expensive rerun, and never repeat an identical failed attempt without changed evidence: change the input, the test, or the hypothesis first.
+4. **Failure-driven escalation:** Stay fast while tests pass. If the **same criterion fails twice consecutively**, escalate: shrink to micro-slices (<=150 changed lines) and write the root-cause diagnosis to `one-shot-work/DIAGNOSIS.md` before the 3rd attempt.
+5. Retry cap: 3 failed attempts on one criterion -> stop, record the blocker in `one-shot-work/DIAGNOSIS.md`, and report `BLOCKED`.
 
 ## 4. Executable Release Gate (No Honor System)
 Before reporting done, follow `gate.md` and run the bundled verifier:

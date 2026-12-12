@@ -591,9 +591,19 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(commit.returncode, 0, commit.stderr)
 
     def _run_scanner(self, repo=None):
+        env = os.environ.copy()
+        if repo is not None:
+            # A plain temporary directory can sit inside an enclosing Git
+            # repository (the test temp dir lives under the project on Windows).
+            # Without a ceiling the scanner walks into that outer history and
+            # reports findings instead of "not a git repository". Ceiling git
+            # discovery at the temporary parent for this subprocess only; a real
+            # repository below it still resolves (test_nested_repo_still_scans).
+            env["GIT_CEILING_DIRECTORIES"] = self.tmp.name
         return subprocess.run(
             [sys.executable, "-I", self.scanner, "--repo", repo or self.repo],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env)
 
     def test_planted_secret_exits_1_and_reports_excerpt(self):
         self._commit_file("note.md",
@@ -619,6 +629,22 @@ class EndToEndTests(unittest.TestCase):
         done = self._run_scanner(repo=plain)
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("not a git repository", done.stderr)
+
+    def test_nested_repo_still_scans_clean(self):
+        # Adjacent success case for the ceiling override: a real repository
+        # below the temporary parent must still be discovered and scanned.
+        nested = os.path.join(self.tmp.name, "nested-repo")
+        os.makedirs(nested)
+        subprocess.run(["git", "-C", nested, "init", "-q"], check=True)
+        with open(os.path.join(nested, "note.md"), "w", encoding="utf-8") as fh:
+            fh.write("clean note about testing version 1.2.3\n")
+        subprocess.run(["git", "-C", nested, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", nested, "-c", "user.name=Tester", "-c",
+                        "user.email=test@example.com", "commit", "-q",
+                        "-m", "add note"], check=True)
+        done = self._run_scanner(repo=nested)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("PATTERN", done.stdout)
 
     def test_repo_pretty_oneline_config_still_scans(self):
         # Regression 2026-11-07 (CRITICAL, watched red): with
