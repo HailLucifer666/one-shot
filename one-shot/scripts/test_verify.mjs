@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { runVerify } from "./verify.mjs";
+import { READINESS_DELAYS, runVerify } from "./verify.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY = path.join(__dirname, "verify.mjs");
@@ -963,7 +963,11 @@ test("G3 profile: --check-receipt records a nested validation span and stays qui
 
 test("G6 readiness: a server that binds late is detected quickly and passes", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-ready-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "v04-ready-profile-"));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  });
   const server = `import http from "node:http";
 setTimeout(() => {
   const s = http.createServer((req, res) => {
@@ -971,7 +975,7 @@ setTimeout(() => {
     res.writeHead(404); res.end("no");
   });
   s.listen(Number(process.env.PORT), "127.0.0.1");
-}, 80);
+}, 40);
 `;
   fs.writeFileSync(path.join(root, "server.mjs"), server);
   fs.mkdirSync(path.join(root, "one-shot-work"), { recursive: true });
@@ -979,12 +983,22 @@ setTimeout(() => {
     startCmd: `${JSON.stringify(process.execPath)} server.mjs`,
     healthPath: "/health",
   }));
+  const profilePath = path.join(profileDir, "run.json");
   const started = Date.now();
-  const res = runCli(["--dir", root, "--skip-browser"]);
+  const res = runCli(["--dir", root, "--skip-browser", "--profile", profilePath]);
   const elapsed = Date.now() - started;
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /PASS\s+server-health/);
   assert.ok(elapsed < 3000, `readiness detection took ${elapsed}ms`);
+  // Pin the schedule itself: a revert to one fixed 150 ms sleep fails here.
+  assert.equal(READINESS_DELAYS[0], 10);
+  assert.equal(READINESS_DELAYS[1], 25);
+  assert.equal(READINESS_DELAYS[READINESS_DELAYS.length - 1], 150);
+  assert.ok(Math.min(...READINESS_DELAYS) <= 25, "first retry must be fast");
+  const profile = JSON.parse(fs.readFileSync(profilePath, "utf-8"));
+  assert.ok(profile.server, "profile must record server timing");
+  assert.ok(profile.server.startupMs < 1000,
+    `readiness detection took ${profile.server.startupMs}ms`);
 });
 
 test("G6 readiness: a server that exits immediately fails fast without waiting the deadline", (t) => {
@@ -1024,4 +1038,100 @@ test("G6 browser: an absent Playwright is recorded as SKIPPED, never PASS", asyn
   const receipt = JSON.parse(fs.readFileSync(path.join(root, "one-shot-work", "GATE-RECEIPT.json"), "utf-8"));
   const check = receipt.checks.find((c) => c.id === "browser-check");
   assert.equal(check.status, "SKIPPED");
+});
+
+// ---------------------------------------------------------------------------
+// Audit follow-up (2026-12-13): confirmed findings from the independent release
+// code audit. Each case failed on the pushed 0.4.0 build and is fixed in place.
+// ---------------------------------------------------------------------------
+
+test("AUDIT: comment-split PEM header is still a secret (fast-path regression)", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-pem-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "key.js"),
+    "-----BEGIN RSA /* hidden gap */ PRIVATE KEY-----\n");
+  const { receipt } = await gate(root);
+  const status = (id) => receipt.checks.find((c) => c.id === id)?.status;
+  assert.equal(status("secrets-scan"), "FAIL",
+    "a block comment spliced inside a PEM header must not hide it");
+  assert.equal(receipt.status, "BLOCKED");
+});
+
+test("AUDIT: a test file larger than the scan cap still counts toward the floor", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-bigtest-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(root, "tests", "big.test.js"),
+    'test("big", () => {});\n' + "// pad\n".repeat(900000));
+  fs.mkdirSync(path.join(root, "one-shot-work"), { recursive: true });
+  fs.writeFileSync(path.join(root, "one-shot-work", "contract.json"),
+    JSON.stringify({ minTestCount: 1 }));
+  const { receipt } = await gate(root);
+  const status = (id) => receipt.checks.find((c) => c.id === id)?.status;
+  assert.equal(status("test-count-floor"), "PASS",
+    "a >5 MiB test file must not be silently uncounted");
+  assert.equal(receipt.status, "PASS");
+});
+
+test("AUDIT: a contract rewritten by a command blocks via input-stability", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-contract-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeBuild(root, "rewrite-contract.cjs",
+    "require('node:fs').writeFileSync('one-shot-work/contract.json','{}');\n");
+  fs.mkdirSync(path.join(root, "one-shot-work"), { recursive: true });
+  fs.writeFileSync(path.join(root, "one-shot-work", "contract.json"),
+    JSON.stringify({ buildCmd: "node rewrite-contract.cjs" }));
+  const { receipt } = await gate(root);
+  const status = (id) => receipt.checks.find((c) => c.id === id)?.status;
+  assert.equal(status("contract-parse"), "PASS");
+  assert.equal(status("input-stability"), "FAIL");
+  assert.equal(receipt.status, "BLOCKED");
+});
+
+test("AUDIT: a baseline rewritten by a command blocks via input-stability", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-baseline-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeBuild(root, "rewrite-baseline.cjs",
+    "require('node:fs').writeFileSync('one-shot-work/baseline.json','{\"files\":{},\"testCount\":99}');\n");
+  fs.mkdirSync(path.join(root, "one-shot-work"), { recursive: true });
+  fs.writeFileSync(path.join(root, "one-shot-work", "baseline.json"),
+    JSON.stringify({ files: {}, testCount: 0 }));
+  fs.writeFileSync(path.join(root, "one-shot-work", "contract.json"),
+    JSON.stringify({ buildCmd: "node rewrite-baseline.cjs" }));
+  const { receipt } = await gate(root);
+  const status = (id) => receipt.checks.find((c) => c.id === id)?.status;
+  assert.equal(status("input-stability"), "FAIL");
+  assert.equal(receipt.status, "BLOCKED");
+});
+
+test("AUDIT: a secret file deleted by the build still fails secrets-scan", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-secretdel-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "secret.js"),
+    'const k = "sk-abcdefghijklmnopqrstuvwx";\n');
+  writeBuild(root, "delete-secret.cjs",
+    "require('node:fs').unlinkSync('secret.js');\n");
+  fs.mkdirSync(path.join(root, "one-shot-work"), { recursive: true });
+  fs.writeFileSync(path.join(root, "one-shot-work", "contract.json"),
+    JSON.stringify({ buildCmd: "node delete-secret.cjs" }));
+  const { receipt } = await gate(root);
+  const check = receipt.checks.find((c) => c.id === "secrets-scan");
+  assert.equal(check.status, "FAIL");
+  assert.match(check.detail, /before commands/);
+  assert.equal(receipt.status, "BLOCKED");
+});
+
+test("AUDIT: a file removed by the build is reported, not silently absent", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "v04-removed-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "file.txt"), "present before commands\n");
+  writeBuild(root, "delete-file.cjs", "require('node:fs').unlinkSync('file.txt');\n");
+  fs.mkdirSync(path.join(root, "one-shot-work"), { recursive: true });
+  fs.writeFileSync(path.join(root, "one-shot-work", "contract.json"),
+    JSON.stringify({ buildCmd: "node delete-file.cjs" }));
+  const { receipt } = await gate(root);
+  const check = receipt.checks.find((c) => c.id === "input-stability");
+  assert.equal(check.status, "FAIL");
+  assert.match(check.detail, /removed during verification: file\.txt/);
+  assert.equal(receipt.status, "BLOCKED");
 });

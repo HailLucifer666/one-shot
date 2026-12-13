@@ -252,7 +252,7 @@ function finishProfile(profile, { complete, error = null } = {}) {
   }
 }
 
-export function walkFiles(root, symlinkIssues = null) {
+export function walkFiles(root, symlinkIssues = null, ioIssues = null) {
   const results = [];
   let realRoot;
   try {
@@ -264,7 +264,10 @@ export function walkFiles(root, symlinkIssues = null) {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      // An unreadable directory must be loud: silently returning here would
+      // certify a tree whose contents were never enumerated.
+      if (ioIssues) ioIssues.push(`unreadable directory: ${path.relative(root, dir).replace(/\\/g, "/") || "."} (${err.code || err.message})`);
       return;
     }
     for (const entry of entries) {
@@ -277,13 +280,13 @@ export function walkFiles(root, symlinkIssues = null) {
         try {
           const resolved = fs.realpathSync(full);
           if (!isInsideRoot(realRoot, resolved)) {
-            if (symlinkIssues) symlinkIssues.push(`escaping symlink: ${path.relative(root, full).replace(/\\/g, "/")}`);
+            if (symlinkIssues) symlinkIssues.push(`escaping symlink: ${relOf(root, full)}`);
             continue;
           }
           const st = fs.statSync(resolved);
           if (st.isFile()) results.push(full);
         } catch {
-          if (symlinkIssues) symlinkIssues.push(`dangling symlink: ${path.relative(root, full).replace(/\\/g, "/")}`);
+          if (symlinkIssues) symlinkIssues.push(`dangling symlink: ${relOf(root, full)}`);
         }
       }
     }
@@ -311,7 +314,7 @@ export function computeTreeHash(root, { contractPath = null } = {}) {
   const all = [...files, ...extras];
   const hash = crypto.createHash("sha256");
   for (const full of all) {
-    const rel = path.relative(root, full).replace(/\\/g, "/");
+    const rel = relOf(root, full);
     hash.update(rel + "\0" + sha256File(full) + "\n");
   }
   return { treeHash: hash.digest("hex"), fileCount: files.length };
@@ -529,12 +532,15 @@ function httpRequest(port, method, urlPath, body = null, headers = {}) {
   });
 }
 
+// Fast first retries, then the original 150 ms cap. Exported so a test can pin
+// the schedule without depending on wall-clock timing.
+export const READINESS_DELAYS = Object.freeze([10, 25, 50, 100, 150]);
+
 async function waitForServer(port, healthPath, child = null, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = "no response";
   let attempt = 0;
-  // Fast first retries, then the original 150 ms cap. The deadline is unchanged.
-  const delays = [10, 25, 50, 100, 150];
+  const delays = READINESS_DELAYS;
   while (Date.now() < deadline) {
     if (child && child.exitCode !== null) {
       throw new Error(`server exited immediately with code ${child.exitCode} before becoming ready`);
@@ -554,7 +560,7 @@ async function waitForServer(port, healthPath, child = null, timeoutMs = 10_000)
 }
 
 function killProcessTree(child) {
-  if (!child || child.killed || child.exitCode !== null || !child.pid) return;
+  if (!child || child.killed || child.exitCode !== null || !child.pid) return false;
   try {
     if (process.platform === "win32") {
       spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
@@ -565,8 +571,9 @@ function killProcessTree(child) {
         child.kill("SIGTERM");
       }
     }
+    return true;
   } catch {
-    try { child.kill(); } catch { /* ignore */ }
+    try { child.kill(); return true; } catch { return false; }
   }
 }
 
@@ -700,8 +707,13 @@ async function runBrowserCheck(pw, targetUrl, checks, profile = null) {
     });
   } finally {
     if (browser) {
-      await measured(profile, "browser-close", () => browser.close().catch(() => {}));
-      browserTiming.closed = true;
+      browserTiming.closed = false;
+      await measured(profile, "browser-close", async () => {
+        try {
+          await browser.close();
+          browserTiming.closed = true;
+        } catch { /* close failed; flag stays false */ }
+      });
     }
   }
 }
@@ -865,7 +877,7 @@ async function probeServer(opts, checks, pw = null, profile = null) {
     }
 
     if (pw && !opts.skipBrowser) {
-      await runBrowserCheck(pw, `http://127.0.0.1:${port}${healthPath}`, checks);
+      await runBrowserCheck(pw, `http://127.0.0.1:${port}${healthPath}`, checks, profile);
     }
   } catch (err) {
     checks.push({
@@ -875,9 +887,8 @@ async function probeServer(opts, checks, pw = null, profile = null) {
     });
   } finally {
     const cleanupStart = performance.now();
-    killProcessTree(child);
+    serverTiming.cleanupOk = killProcessTree(child);
     serverTiming.cleanupMs = Number((performance.now() - cleanupStart).toFixed(3));
-    serverTiming.cleanupOk = true;
     profileSpan(profile, "server-cleanup", serverTiming.cleanupMs, { checkId: "server-cleanup" });
   }
 }
@@ -1042,13 +1053,18 @@ function testFloorCheck(contract, baseline, baselineError, actual) {
 function mergeCheck(pre, post) {
   if (!pre) return post;
   if (!post) return pre;
-  if (pre.status === "FAIL" && post.status !== "FAIL") return pre;
+  if (pre.status === "FAIL" && post.status !== "FAIL") {
+    return { ...pre, detail: `before commands: ${pre.detail}` };
+  }
   if (post.status === "FAIL") return post;
   return pre;
 }
 
 function relOf(root, full) {
-  return path.relative(root, full).split(path.sep).join("/");
+  // One normalization for every digest and report path: computeTreeHash,
+  // checkReceipt and readHashScan must agree byte-for-byte, including on POSIX
+  // filenames that contain a literal backslash.
+  return path.relative(root, full).replace(/\\/g, "/");
 }
 
 function countTestsInText(stripped, ext) {
@@ -1088,10 +1104,11 @@ function scanTextOnly(root, files) {
     }
     bytesRead += Buffer.byteLength(raw, "utf-8");
     const rel = relOf(root, file);
-    // Fast path: if the raw bytes contain no secret-shaped token, no stripped
-    // form can contain one (stripping only removes characters). This skips the
-    // expensive comment parser on the overwhelmingly common benign file.
-    if (SECRET_RE.test(raw)) {
+    // Fast path: stripping cannot create a new secret-shaped token except for
+    // the PEM header, whose character class allows spaces — a block comment
+    // spliced inside the header becomes a space and completes the match. Any
+    // file mentioning a PEM header therefore takes the slow path.
+    if (SECRET_RE.test(raw) || raw.includes("-----BEGIN")) {
       const m = SECRET_RE.exec(stripComments(raw, ext));
       if (m) secretHits.push(`${rel}: ${m[0].slice(0, 12)}...`);
     }
@@ -1133,10 +1150,17 @@ function readHashScan(root, files, { contractPath, baselinePath }) {
     hash.update(rel + "\0" + digests.get(rel) + "\n");
     const ext = path.extname(file).toLowerCase();
     if (path.basename(file) === ".env") envFiles += 1;
+    // Test counting happens before the scan size cap: a large test file must
+    // still satisfy the floor (countTestDefinitions has no cap either).
+    if (TEST_FILE_RE.test(rel) && [".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".py"].includes(ext)) {
+      testCount += countTestsInText(stripComments(bytes.toString("utf-8"), ext), ext);
+    }
     if (!CODE_AND_CONFIG_EXTS.has(ext) || bytes.length > MAX_SCAN_FILE_BYTES) continue;
     bytesRead += bytes.length;
     const raw = bytes.toString("utf-8");
-    const stripped = SECRET_RE.test(raw) ? stripComments(raw, ext) : raw;
+    // PEM headers can be completed by comment-stripping (space class), so they
+    // always take the slow path; other patterns cannot be created by removal.
+    const stripped = (SECRET_RE.test(raw) || raw.includes("-----BEGIN")) ? stripComments(raw, ext) : raw;
     const m = SECRET_RE.exec(stripped);
     if (m) secretHits.push(`${rel}: ${m[0].slice(0, 12)}...`);
     if (ext === ".html" || ext === ".htm") {
@@ -1144,11 +1168,6 @@ function readHashScan(root, files, { contractPath, baselinePath }) {
       for (const phrase of BANNED_HTML_PHRASES) {
         if (vis.includes(phrase)) placeholderHits.push(`${rel}: "${phrase}"`);
       }
-    }
-    if (TEST_FILE_RE.test(rel) && [".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".py"].includes(ext)) {
-      // Test counting must always see comment-stripped text, independent of the
-      // secret fast path (a commented-out test must not count).
-      testCount += countTestsInText(stripComments(raw, ext), ext);
     }
   }
   const extras = [];
@@ -1164,7 +1183,7 @@ function readHashScan(root, files, { contractPath, baselinePath }) {
     }
   }
   for (const extra of extras) {
-    hash.update(path.relative(root, extra.path).replace(/\\/g, "/") + "\0" +
+    hash.update(relOf(root, extra.path) + "\0" +
       crypto.createHash("sha256").update(extra.bytes).digest("hex") + "\n");
   }
   return {
@@ -1232,7 +1251,10 @@ export async function runVerify(rawOpts) {
     typeof contract?.minTestCount === "number" || typeof contract?.minTestDelta === "number";
   const needPreWalk = hasWriters || wantsPreDigests;
   const symlinkIssues = [];
-  const preFiles = needPreWalk ? measuredSync(profile, "walk", () => walkFiles(root, symlinkIssues)) : null;
+  const preIoIssues = [];
+  const preFiles = needPreWalk
+    ? measuredSync(profile, "walk", () => walkFiles(root, symlinkIssues, preIoIssues))
+    : null;
   if (profile && preFiles) profile.counters.files = preFiles.length;
 
   // Pre-command inventory checks: structural findings are retained, not reset.
@@ -1335,7 +1357,8 @@ export async function runVerify(rawOpts) {
   // 5. Final phase: every writer has run. Enumerate again, read each file once,
   // and resolve receipt checks against the final tree.
   const postSymlink = [];
-  const postFiles = walkFiles(root, postSymlink);
+  const postIoIssues = [];
+  const postFiles = measuredSync(profile, "final-walk", () => walkFiles(root, postSymlink, postIoIssues));
   const pass = measuredSync(profile, "final-pass", () =>
     readHashScan(root, postFiles, { contractPath, baselinePath }));
   if (profile) {
@@ -1343,7 +1366,16 @@ export async function runVerify(rawOpts) {
     profile.counters.bytesScanned = pass.bytesRead;
   }
 
-  const stability = [...pass.errors];
+  const stability = [...pass.errors, ...preIoIssues, ...postIoIssues];
+  if (preFiles) {
+    // Files present before the commands and absent afterwards were removed by a
+    // writer; the final tree no longer contains what the pre-checks certified.
+    const postSet = new Set(postFiles.map((f) => relOf(root, f)));
+    for (const file of preFiles) {
+      const rel = relOf(root, file);
+      if (!postSet.has(rel)) stability.push(`removed during verification: ${rel}`);
+    }
+  }
   const contractBytesFinal = fs.existsSync(contractPath) && fs.statSync(contractPath).isFile()
     ? fs.readFileSync(contractPath) : null;
   if ((preContractBytes === null) !== (contractBytesFinal === null) ||

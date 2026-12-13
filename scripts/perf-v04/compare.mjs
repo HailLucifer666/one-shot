@@ -61,6 +61,7 @@ function bootstrapMedianRatio(pairs, seed, resamples = 10_000) {
     const mc = stats(cand).median;
     if (mc > 0) ratios.push(mb / mc);
   }
+  if (ratios.length === 0) return null;
   ratios.sort((a, b) => a - b);
   const lo = ratios[Math.floor(0.025 * (ratios.length - 1))];
   const hi = ratios[Math.floor(0.975 * (ratios.length - 1))];
@@ -76,6 +77,14 @@ function readJsonl(file) {
       throw new Error(`raw.jsonl line ${i + 1} is not JSON: ${err.message}`);
     }
   });
+}
+
+export function goalVerdict(ratio, ci, target) {
+  if (!Number.isFinite(ratio)) return { status: "UNMEASURED", reason: "no ratio" };
+  if (ratio < target) return { status: "TARGET MISSED", reason: "point ratio below target" };
+  if (!ci) return { status: "TARGET MISSED", reason: "no bootstrap interval" };
+  if (ci[0] <= 1) return { status: "TARGET MISSED", reason: "95% interval spans 1" };
+  return { status: "TARGET MET", reason: null };
 }
 
 export function compareRun(runDir, { seedOverride = null } = {}) {
@@ -152,7 +161,7 @@ export function compareRun(runDir, { seedOverride = null } = {}) {
       if (line.fixture?.treeHash !== fixture.treeHash) tags.push("fixture tree hash mismatch");
       if (line.fixture?.fileCount !== fixture.fileCount) tags.push("fixture file count mismatch");
     }
-    if (!Number.isFinite(line.wallMs) || line.wallMs < 0) tags.push("non-finite wall time");
+    if (!Number.isFinite(line.wallMs) || line.wallMs <= 0) tags.push("non-positive wall time");
     if (line.error !== null && line.error !== undefined) tags.push(`spawn error ${line.error}`);
     if (line.signal) tags.push(`signal ${line.signal}`);
     if (!Number.isInteger(line.exit)) tags.push("null/absent exit code");
@@ -309,6 +318,7 @@ export function compareRun(runDir, { seedOverride = null } = {}) {
       entry.ratio = Number((entry.base.median / entry.candidate.median).toFixed(4));
       entry.timeSavedPct = Number((100 * (1 - entry.candidate.median / entry.base.median)).toFixed(2));
       entry.ci95 = bootstrapMedianRatio(pairs, seed);
+      if (entry.ci95 === null) invalid.push({ sample: id, tags: ["no positive paired ratio available"] });
       entry.pairs = pairs.length;
     }
     const maxRss = (arm) => {
@@ -334,14 +344,15 @@ export function compareRun(runDir, { seedOverride = null } = {}) {
       const s = scenarios[id];
       if (!s || !s.base || !s.candidate) { results[id] = { status: "UNMEASURED" }; continue; }
       const pct = Number((100 * (1 - s.candidate.median / s.base.median)).toFixed(2));
+      const targetRatio = 1 / (1 - goalDefs.startupPercent / 100);
+      const verdict = goalVerdict(s.ratio, s.ci95, targetRatio);
       results[id] = {
         baseMedian: s.base.median,
         candMedian: s.candidate.median,
         percentImprovement: pct,
         target: kind === "startup" ? goalDefs.startupPercent : null,
-        status: kind === "startup"
-          ? (pct >= goalDefs.startupPercent ? "TARGET MET" : "TARGET MISSED")
-          : null,
+        status: kind === "startup" ? verdict.status : null,
+        reason: kind === "startup" ? verdict.reason : null,
       };
     }
     return results;
@@ -349,15 +360,19 @@ export function compareRun(runDir, { seedOverride = null } = {}) {
   goals.startup = config.mode === "paired" ? goalFor(["help-direct", "help-wrapped"], "startup") : { status: "UNMEASURED (baseline-only run)" };
   const v10k = scenarios["verify-10000"];
   goals.verify10000 = config.mode === "paired" && v10k?.ratio !== undefined
-    ? {
-      baseMedian: v10k.base.median,
-      candMedian: v10k.candidate.median,
-      speedup: v10k.ratio,
-      target: goalDefs.verify10000Speedup,
-      status: v10k.ratio >= goalDefs.verify10000Speedup ? "TARGET MET" : "TARGET MISSED",
-      ci95: v10k.ci95,
-      note: "claims a win only when the seeded 95% paired bootstrap interval excludes 1",
-    }
+    ? (() => {
+      const verdict = goalVerdict(v10k.ratio, v10k.ci95, goalDefs.verify10000Speedup);
+      return {
+        baseMedian: v10k.base.median,
+        candMedian: v10k.candidate.median,
+        speedup: v10k.ratio,
+        target: goalDefs.verify10000Speedup,
+        status: verdict.status,
+        reason: verdict.reason,
+        ci95: v10k.ci95,
+        note: "claims a win only when the seeded 95% paired bootstrap interval excludes 1",
+      };
+    })()
     : { status: "UNMEASURED (baseline-only run)" };
   goals.liveEndToEnd = {
     status: "UNPROVEN",
@@ -395,7 +410,6 @@ export function compareRun(runDir, { seedOverride = null } = {}) {
 
   let exitCode = 0;
   if (errors.length || invalid.length || missing.length) exitCode = 2;
-  else if (accuracy.length) exitCode = 1;
   return { summary, exitCode };
 }
 

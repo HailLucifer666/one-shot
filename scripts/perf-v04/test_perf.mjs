@@ -9,7 +9,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { compareRun } from "./compare.mjs";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { compareRun, goalVerdict } from "./compare.mjs";
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -345,5 +347,50 @@ test("rejects unpaired arm ordering", () => {
     assert.ok(summary.validation.errors.some((e) => e.includes("arm order imbalance")), JSON.stringify(summary.validation));
   } finally {
     cleanup(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Audit follow-up (2026-12-13): comparator and diagnostic-mode hardening.
+// ---------------------------------------------------------------------------
+
+test("AUDIT: zero-duration samples are rejected as impossible evidence", () => {
+  const { tmp, runDir } = buildSyntheticRun({ mode: "paired", wallsBase: [100, 110], wallsCand: [0, 100] });
+  try {
+    const { summary, exitCode } = compareRun(runDir);
+    assert.equal(exitCode, 2);
+    assert.ok(summary.validation.invalid.some((v) => v.tags.some((t) => t.includes("non-positive"))),
+      JSON.stringify(summary.validation));
+  } finally {
+    cleanup(tmp);
+  }
+});
+
+test("AUDIT: a goal is met only when the bootstrap interval excludes 1", () => {
+  assert.equal(goalVerdict(2.5, [1.2, 3.0], 2).status, "TARGET MET");
+  assert.equal(goalVerdict(2.5, [0.9, 3.0], 2).status, "TARGET MISSED");
+  assert.match(goalVerdict(2.5, [0.9, 3.0], 2).reason, /spans 1/);
+  assert.equal(goalVerdict(1.5, [1.1, 2.0], 2).status, "TARGET MISSED");
+  assert.equal(goalVerdict(2.5, null, 2).status, "TARGET MISSED");
+});
+
+test("AUDIT: diagnostic preload writes a probe and counts child launches", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "perf-preload-"));
+  const probePath = path.join(tmp, "probe.json");
+  const preloadUrl = pathToFileURL(path.resolve("scripts", "perf-v04", "preload.mjs")).href;
+  const child = spawnSync(process.execPath, ["-e",
+    "const {spawnSync}=require('node:child_process');spawnSync(process.execPath,['-e','0']);"],
+  {
+    encoding: "utf-8",
+    timeout: 60_000,
+    env: { ...process.env, PERF_PROBE_OUT: probePath, NODE_OPTIONS: `--import ${preloadUrl}` },
+  });
+  try {
+    assert.equal(child.status, 0, child.stderr);
+    assert.ok(fs.existsSync(probePath), "probe file must be written");
+    const probe = JSON.parse(fs.readFileSync(probePath, "utf-8"));
+    assert.equal(probe.counters.spawnSync, 1, JSON.stringify(probe.counters));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

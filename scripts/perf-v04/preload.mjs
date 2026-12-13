@@ -51,7 +51,10 @@ fs.readFileSync = function (...args) {
   return value;
 };
 
-const cp = await import("node:child_process");
+// Default import is the mutable CommonJS export object; the namespace object
+// from a named import is read-only and assignment throws under --import.
+import cp from "node:child_process";
+import module from "node:module";
 for (const name of ["spawn", "spawnSync"]) {
   const original = cp[name];
   if (typeof original !== "function") continue;
@@ -60,6 +63,9 @@ for (const name of ["spawn", "spawnSync"]) {
     return original.apply(this, args);
   };
 }
+// ESM named imports snapshot the CJS exports at instantiation; resync them so a
+// consumer using `import { spawnSync }` sees the counting wrapper.
+module.syncBuiltinESMExports();
 
 process.on("exit", () => {
   try {

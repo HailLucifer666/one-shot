@@ -26,6 +26,8 @@ public or test caller were kept.
 | `walkFiles`, `sha256File`, `computeTreeHash`, `checkReceipt` | CLI + tests + harness | Public API; freshness checks must stay independent of `runVerify` |
 | `contrastRatio`, `auditDomElements` | browser audit + tests | Unit-tested DOM contract |
 
+The independent audit follow-up added shared guards and their tests; it removed no export and no check.
+
 No public export was removed. No historical benchmark, starter or user file was
 modified; `benchmark-v3/starters/09-notes-app` still verifies 7/7 byte-identical.
 
@@ -33,12 +35,12 @@ modified; `benchmark-v3/starters/09-notes-app` still verifies 7/7 byte-identical
 
 | Category | Added | Deleted | Net |
 |---|---|---|---|
-| Production runtime (`bin/one-shot.mjs`, `one-shot/scripts/verify.mjs`) | 628 | 196 | +432 |
+| Production runtime (`bin/one-shot.mjs`, `one-shot/scripts/verify.mjs`) | 670 | 206 | +464 |
 | Skill text / packaging / docs (SKILL.md, gate.md, package.json, README, CI) | 13 | 10 | +3 |
-| Tests (`bin/test_cli.mjs`, `test_verify.mjs`, validator + audit tests) | 522 | 10 | +512 |
-| Harness (new `scripts/perf-v04/*.mjs`) | 2499 | 0 | +2499 |
+| Tests (`bin/test_cli.mjs`, `test_verify.mjs`, validator + audit tests) | 632 | 10 | +622 |
+| Harness (new `scripts/perf-v04/*.mjs`) | 2596 | 0 | +2596 |
 | New docs (protocol, deletions inventory, report) | 203 | 0 | +203 |
 
-Net production lines (runtime + skill/packaging): **+435**. Most of the runtime
+Net production lines (runtime + skill/packaging): **+467**. Most of the runtime
 increase is the shared check functions and the opt-in profile collector; the
 duplicated scan/hash logic it replaced accounts for the deletions.
